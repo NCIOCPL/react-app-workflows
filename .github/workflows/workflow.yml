@@ -50,7 +50,7 @@ jobs:
           echo "repo_owner=${REPO_OWNER}" >> $GITHUB_OUTPUT
           echo "repo_name=${REPO_NAME}" >> $GITHUB_OUTPUT
       - name: Add Comment on Where to Test
-        uses: actions/github-script@v6
+        uses: actions/github-script@v9
         if: startsWith(github.repository, 'NCIOCPL') && github.event_name == 'pull_request' && github.event.action == 'opened'
         env:
           BUILD_NAME: ${{steps.set_vars.outputs.build_name}}
@@ -70,12 +70,12 @@ jobs:
             })
       ## This clones and checks out.
       - name: Checkout branch
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       ## Setup node and npm caching.
       - name: Setup Node
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v7
         with:
-          node-version-file: '${{ inputs.app_path }}.nvmrc'
+          node-version-file: ${{ format('{0}/.nvmrc', inputs.app_path) }}
           cache: 'npm'
           registry-url: https://npm.pkg.github.com
           scope: '@nciocpl'
@@ -115,26 +115,225 @@ jobs:
           echo $BUILD_INFO > ./build/build-info.json
       ## Upload the test results artifact
       - name: Archive production artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results
-          path: ${{ inputs.app_path }}coverage
+          path: ${{ format('{0}/coverage', inputs.app_path) }}
       ## Upload the test results artifact
       - name: Archive production artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-artifact
-          path: ${{ inputs.app_path }}build
+          path: ${{ format('{0}/build', inputs.app_path) }}
+  backstop:
+    name: Backstop visual regression tests
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ format('./{0}', inputs.app_path) }}
+    env:
+      CI: true
+      PORT: '3000'
+      testBaseUrl: http://localhost:3000
+      WAIT_ON_TIMEOUT: '300000'
+    steps:
+      - name: Checkout app
+        uses: actions/checkout@v7
+      - name: Detect Backstop configuration
+        id: detect
+        run: |
+          if [[ ! -e backstop.config.js && ! -L backstop.config.js ]]; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo 'Backstop: no backstop.config.js in app_path; visual testing is not configured.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # A broken symlink/directory is an invalid config, not an opt-out.
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          app_key=$(printf '%s' "$PWD" | sha256sum | cut -c1-12)
+          echo "app_key=$app_key" >> "$GITHUB_OUTPUT"
+          mkdir -p backstop_data/ci
+          {
+            date -u '+Captured at: %Y-%m-%dT%H:%M:%SZ'
+            uname -a
+            if [[ -f /etc/os-release ]]; then cat /etc/os-release; fi
+            printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            printf 'Repository: %s\nChecked-out commit: %s\nPR head: %s\n' \
+              "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" "$PR_HEAD_SHA"
+            printf 'Caller workflow: %s\nRun: %s/%s/actions/runs/%s/attempts/%s\n' \
+              "$GITHUB_WORKFLOW_REF" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } > backstop_data/ci/runner-environment.txt
+          test -f backstop.config.js
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      - name: Setup Node for Backstop
+        if: steps.detect.outputs.enabled == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ format('{0}/.nvmrc', inputs.app_path) }}
+          cache: npm
+          cache-dependency-path: ${{ format('{0}/package-lock.json', inputs.app_path) }}
+          registry-url: https://npm.pkg.github.com
+          scope: '@nciocpl'
+      - name: Install Backstop dependencies
+        if: steps.detect.outputs.enabled == 'true'
+        run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # This job captures with Playwright, not Cypress or Puppeteer.
+          CYPRESS_INSTALL_BINARY: '0'
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+      - name: Validate capture configuration and record browser environment
+        if: steps.detect.outputs.enabled == 'true'
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const os = require('node:os');
+          const { createRequire } = require('node:module');
+          const config = require(path.resolve('backstop.config.js'));
+          if (config.engine !== 'playwright' || (config.engineOptions?.browser || 'chromium') !== 'chromium' || !config.scenarios?.length) {
+            throw new Error('Shared Backstop CI requires nonempty scenarios using Playwright Chromium.');
+          }
+          if (config.scenarios.some((scenario) => !(scenario.viewports || config.viewports)?.length)) {
+            throw new Error('Every Backstop scenario must have at least one viewport.');
+          }
+          const paths = {
+            bitmaps_reference: 'backstop_data/reference',
+            bitmaps_test: 'backstop_data/regression_tests',
+            html_report: 'backstop_data/html-report',
+            ci_report: 'backstop_data/ci-report',
+          };
+          for (const [key, expected] of Object.entries(paths)) {
+            if (!config.paths?.[key] || path.resolve(config.paths[key]) !== path.resolve(expected)) {
+              throw new Error(`Shared Backstop CI requires paths.${key} = ${expected}.`);
+            }
+          }
+          const fromBackstop = createRequire(require.resolve('backstopjs/package.json'));
+          const playwrightPackage = fromBackstop.resolve('playwright/package.json');
+          const fromPlaywright = createRequire(playwrightPackage);
+          const corePackage = fromPlaywright.resolve('playwright-core/package.json');
+          const { browsers } = require(path.join(path.dirname(corePackage), 'browsers.json'));
+          const metadata = {
+            capturedAt: new Date().toISOString(),
+            checkedOutCommit: process.env.CAPTURE_COMMIT,
+            platform: os.platform(),
+            architecture: os.arch(),
+            kernel: os.release(),
+            node: process.version,
+            backstopjs: fromBackstop('./package.json').version,
+            playwright: require(playwrightPackage).version,
+            chromium: browsers.filter(({ name }) => ['chromium', 'chromium-headless-shell'].includes(name)),
+            scenarios: config.scenarios.length,
+            screenshots: config.scenarios.reduce((total, scenario) => total + (scenario.viewports || config.viewports).length, 0),
+          };
+          fs.writeFileSync('backstop_data/ci/capture-environment.json', JSON.stringify(metadata, null, 2) + '\n');
+          fs.writeFileSync('backstop_data/ci/playwright-cli.txt', path.join(path.dirname(playwrightPackage), 'cli.js'));
+          NODE
+          npm --version > backstop_data/ci/npm-version.txt
+          sha256sum package-lock.json > backstop_data/ci/input-hashes.txt
+          if [[ -f backstop_data/fixtures/google-fonts.css ]]; then
+            sha256sum backstop_data/fixtures/google-fonts.css >> backstop_data/ci/input-hashes.txt
+          fi
+        env:
+          CAPTURE_COMMIT: ${{ github.sha }}
+      - name: Install Backstop's Chromium and Linux libraries
+        if: steps.detect.outputs.enabled == 'true'
+        run: node "$(cat backstop_data/ci/playwright-cli.txt)" install --with-deps chromium 2>&1 | tee backstop_data/ci/browser-install.log
+      - name: Start preview, run safety checks and compare screenshots
+        if: steps.detect.outputs.enabled == 'true'
+        run: |
+          export PATH="$PWD/node_modules/.bin:$PATH"
+          test_command='backstop test --config=backstop.config.js'
+          # Optional app-owned safety tests run against the same managed preview.
+          if compgen -G 'backstop_data/tests/*.test.js' > /dev/null; then
+            test_command="node --test backstop_data/tests/*.test.js && $test_command"
+          fi
+          start-server-and-test \
+            'npm run start:silent > backstop_data/ci/preview.log 2>&1' \
+            http-get://localhost:3000 \
+            "$test_command" 2>&1 | tee backstop_data/ci/backstop.log
+      - name: Package Backstop evidence
+        if: always() && steps.detect.outputs.enabled == 'true'
+        run: |
+          # A single tar preserves report-relative links and never flattens paths.
+          tar -czf "$RUNNER_TEMP/backstop-${APP_KEY}.tar.gz" backstop_data
+          cat <<'SUMMARY' >> "$GITHUB_STEP_SUMMARY"
+          ### Backstop: review and approve image changes
+
+          An intentional UI change can correctly fail comparison against an older reference image. **Approval means updating the reviewed reference PNGs in Git—not approving the PR or rerunning the failed job.**
+
+          Backstop does not block preview deployment.
+
+          #### 1. Review the failed images
+
+          1. Download this run’s `backstop-results-*` artifact. Unzip it, then extract its `.tar.gz` into an **empty review directory outside your checkout**.
+          2. Open `backstop_data/html-report/index.html`, if present. Compare the reference, test, and diff images across all affected configurations and viewport sizes.
+          3. Confirm that the new element looks correct and that no unrelated content, fonts, spacing, or responsive behavior regressed.
+
+          **Do not approve capture errors, missing content, or unexplained differences.** Check `backstop_data/ci/` for available logs and environment metadata. The artifact’s `reference/` folder contains the **old baseline**, not the new images to approve.
+
+          #### 2. Approve only the intended changes
+
+          1. Use a local checkout matching the tested code. If the UI, scenarios, fixtures, or dependencies have changed since that run, obtain fresh CI captures first.
+          2. From the app directory (`app_path`, or the repository root by default), use the Node version in `.nvmrc` and install dependencies with `npm ci`.
+          3. Move any existing local `backstop_data/regression_tests/` aside. Copy the artifact’s `regression_tests/<timestamp>/` into your checkout so **only that reviewed run** is present.
+          4. Promote the reviewed screenshots:
+
+             ```sh
+             npx --no-install backstop approve --config=backstop.config.js --filter='<reviewed-filename-regex>'
+             git status --short -- backstop_data/reference/
+             git diff --stat -- backstop_data/reference/
+             ```
+
+          Replace `<reviewed-filename-regex>` with a regex matching only the intended PNG filenames. Approval filters match **filenames, not scenario labels**, and may select multiple images—review every match. Backstop uses the latest local test run, so do not mix artifacts or local captures.
+
+          Approval copies the existing CI screenshots; it does not launch a browser. You can approve Linux captures on a Mac without recreating them locally.
+
+          #### 3. Commit and verify
+
+          Review the changed and newly added reference PNGs, then commit only the approved files in `backstop_data/reference/` and push to the PR branch. Include the artifact’s run URL and review context in the PR.
+
+          The new PR run compares against those updated references. The original failed run stays failed; the new run should pass if no other differences remain.
+
+          #### Alternative: generate a fresh reference set
+
+          For an initial baseline, new scenarios, or a broader intentional refresh:
+
+          1. Run the app’s **Generate Backstop Reference Images** workflow on the intended PR branch. If unavailable, configure the manual caller described in the shared workflow README.
+          2. After a successful run, download `backstop-reference-candidates-*` and extract its `.tar.gz` into a separate review directory.
+          3. Review the generated `backstop_data/reference/` PNGs before copying approved files into your checkout. Replace the entire reference set only after reviewing the entire set; remove obsolete files only when confirmed unused.
+          4. Commit the reviewed references and push to trigger a new PR comparison.
+
+          **Never approve images solely to make a check green.**
+          SUMMARY
+        env:
+          APP_KEY: ${{ steps.detect.outputs.app_key }}
+      - name: Upload Backstop evidence
+        if: always() && steps.detect.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: backstop-results-${{ steps.detect.outputs.app_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backstop-${{ steps.detect.outputs.app_key }}.tar.gz
+          retention-days: 14
+          if-no-files-found: error
   deploy-test:
     name: Deploy built artifacts to test server
     ## Only do this if the repo is NCIOCPL
-    if: startsWith(github.repository, 'NCIOCPL')
-    ## This job depends on build completing
-    needs: build
+    # Deploy as soon as build succeeds; Backstop runs independently.
+    if: >-
+      ${{ !cancelled() && startsWith(github.repository, 'NCIOCPL') &&
+          needs.build.result == 'success' }}
+    needs: [build]
     runs-on: ubuntu-latest
     steps:
       - name: Download built app
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: build-artifact
           path: build-artifact

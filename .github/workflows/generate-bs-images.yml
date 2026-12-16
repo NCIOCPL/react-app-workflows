@@ -1,0 +1,171 @@
+name: Generate Backstop Reference Images
+on:
+  workflow_call:
+    inputs:
+      app_path:
+        description: Is there a path prefix for the app
+        required: false
+        type: string
+        default: './'
+jobs:
+  generate_images:
+    name: Generate Backstop reference candidates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ format('./{0}', inputs.app_path) }}
+    env:
+      CI: true
+      PORT: '3000'
+      testBaseUrl: http://localhost:3000
+      WAIT_ON_TIMEOUT: '300000'
+    steps:
+      - name: Checkout app
+        uses: actions/checkout@v7
+      - name: Detect Backstop configuration
+        id: detect
+        run: |
+          if [[ ! -e backstop.config.js && ! -L backstop.config.js ]]; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo 'Backstop: reference generation requires backstop.config.js in app_path.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # A broken symlink/directory is an invalid config, not an opt-out.
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          app_key=$(printf '%s' "$PWD" | sha256sum | cut -c1-12)
+          echo "app_key=$app_key" >> "$GITHUB_OUTPUT"
+          mkdir -p backstop_data/ci
+          {
+            date -u '+Captured at: %Y-%m-%dT%H:%M:%SZ'
+            uname -a
+            if [[ -f /etc/os-release ]]; then cat /etc/os-release; fi
+            printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            printf 'Repository: %s\nChecked-out commit: %s\nPR head: %s\n' \
+              "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" "$PR_HEAD_SHA"
+            printf 'Caller workflow: %s\nRun: %s/%s/actions/runs/%s/attempts/%s\n' \
+              "$GITHUB_WORKFLOW_REF" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } > backstop_data/ci/runner-environment.txt
+          test -f backstop.config.js
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      - name: Setup Node for Backstop
+        if: steps.detect.outputs.enabled == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ format('{0}/.nvmrc', inputs.app_path) }}
+          cache: npm
+          cache-dependency-path: ${{ format('{0}/package-lock.json', inputs.app_path) }}
+          registry-url: https://npm.pkg.github.com
+          scope: '@nciocpl'
+      - name: Install Backstop dependencies
+        if: steps.detect.outputs.enabled == 'true'
+        run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # This job captures with Playwright, not Cypress or Puppeteer.
+          CYPRESS_INSTALL_BINARY: '0'
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+      - name: Validate capture configuration and record browser environment
+        if: steps.detect.outputs.enabled == 'true'
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const os = require('node:os');
+          const { createRequire } = require('node:module');
+          const config = require(path.resolve('backstop.config.js'));
+          if (config.engine !== 'playwright' || (config.engineOptions?.browser || 'chromium') !== 'chromium' || !config.scenarios?.length) {
+            throw new Error('Shared Backstop CI requires nonempty scenarios using Playwright Chromium.');
+          }
+          if (config.scenarios.some((scenario) => !(scenario.viewports || config.viewports)?.length)) {
+            throw new Error('Every Backstop scenario must have at least one viewport.');
+          }
+          const paths = {
+            bitmaps_reference: 'backstop_data/reference',
+            bitmaps_test: 'backstop_data/regression_tests',
+            html_report: 'backstop_data/html-report',
+            ci_report: 'backstop_data/ci-report',
+          };
+          for (const [key, expected] of Object.entries(paths)) {
+            if (!config.paths?.[key] || path.resolve(config.paths[key]) !== path.resolve(expected)) {
+              throw new Error(`Shared Backstop CI requires paths.${key} = ${expected}.`);
+            }
+          }
+          const fromBackstop = createRequire(require.resolve('backstopjs/package.json'));
+          const playwrightPackage = fromBackstop.resolve('playwright/package.json');
+          const fromPlaywright = createRequire(playwrightPackage);
+          const corePackage = fromPlaywright.resolve('playwright-core/package.json');
+          const { browsers } = require(path.join(path.dirname(corePackage), 'browsers.json'));
+          const metadata = {
+            capturedAt: new Date().toISOString(),
+            checkedOutCommit: process.env.CAPTURE_COMMIT,
+            platform: os.platform(),
+            architecture: os.arch(),
+            kernel: os.release(),
+            node: process.version,
+            backstopjs: fromBackstop('./package.json').version,
+            playwright: require(playwrightPackage).version,
+            chromium: browsers.filter(({ name }) => ['chromium', 'chromium-headless-shell'].includes(name)),
+            scenarios: config.scenarios.length,
+            screenshots: config.scenarios.reduce((total, scenario) => total + (scenario.viewports || config.viewports).length, 0),
+          };
+          fs.writeFileSync('backstop_data/ci/capture-environment.json', JSON.stringify(metadata, null, 2) + '\n');
+          fs.writeFileSync('backstop_data/ci/playwright-cli.txt', path.join(path.dirname(playwrightPackage), 'cli.js'));
+          NODE
+          npm --version > backstop_data/ci/npm-version.txt
+          sha256sum package-lock.json > backstop_data/ci/input-hashes.txt
+          if [[ -f backstop_data/fixtures/google-fonts.css ]]; then
+            sha256sum backstop_data/fixtures/google-fonts.css >> backstop_data/ci/input-hashes.txt
+          fi
+        env:
+          CAPTURE_COMMIT: ${{ github.sha }}
+      - name: Install Backstop's Chromium and Linux libraries
+        if: steps.detect.outputs.enabled == 'true'
+        run: node "$(cat backstop_data/ci/playwright-cli.txt)" install --with-deps chromium 2>&1 | tee backstop_data/ci/browser-install.log
+      - name: Start preview, run safety checks and generate references
+        if: steps.detect.outputs.enabled == 'true'
+        run: |
+          export PATH="$PWD/node_modules/.bin:$PATH"
+          test_command='backstop reference --config=backstop.config.js'
+          # Optional app-owned safety tests run against the same managed preview.
+          if compgen -G 'backstop_data/tests/*.test.js' > /dev/null; then
+            test_command="node --test backstop_data/tests/*.test.js && $test_command"
+          fi
+          start-server-and-test \
+            'npm run start:silent > backstop_data/ci/preview.log 2>&1' \
+            http-get://localhost:3000 \
+            "$test_command" 2>&1 | tee backstop_data/ci/backstop.log
+      - name: Package Backstop reference candidates
+        if: success() && steps.detect.outputs.enabled == 'true'
+        run: |
+          # Only successful captures are offered as reference candidates.
+          tar -czf "$RUNNER_TEMP/backstop-reference-${APP_KEY}.tar.gz" backstop_data/reference backstop_data/ci
+          {
+            echo '### Backstop reference candidates'
+            echo 'Download the reference artifact and extract its tar.gz into a separate review directory.'
+            echo 'Review backstop_data/reference/ and the environment metadata in backstop_data/ci/.'
+            echo 'These images are candidates, not approved references. Commit only reviewed images to the app repository.'
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          APP_KEY: ${{ steps.detect.outputs.app_key }}
+      - name: Upload Backstop reference candidates
+        if: success() && steps.detect.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: backstop-reference-candidates-${{ steps.detect.outputs.app_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backstop-reference-${{ steps.detect.outputs.app_key }}.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+      - name: Upload reference generation failure logs
+        if: failure() && steps.detect.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: backstop-reference-failure-${{ steps.detect.outputs.app_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ format('{0}/backstop_data/ci', inputs.app_path) }}
+          retention-days: 14
+          if-no-files-found: error
